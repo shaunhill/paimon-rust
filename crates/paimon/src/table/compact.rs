@@ -1384,11 +1384,13 @@ pub(super) fn ensure_supported(table: &Table) -> Result<()> {
                     .iter()
                     .any(|field| field.data_type().is_blob_file_field())))
         || options.vector_file_format().is_some()
-        || options.rowkind_field().is_some()
+        // `rowkind.field` only tells the writer how to derive each row's kind;
+        // primary-key files already store it in `_VALUE_KIND`, as in Java.
+        || (options.rowkind_field().is_some() && table.schema().primary_keys().is_empty())
         || options.bucket() < -1
     {
         return Err(Error::Unsupported {
-            message: "Compaction does not support row tracking, data evolution, deletion vectors, query authorization, rowkind fields, postpone buckets or dedicated blob/vector storage".into(),
+            message: "Compaction does not support row tracking, data evolution, deletion vectors, query authorization, rowkind fields on append tables, postpone buckets or dedicated blob/vector storage".into(),
         });
     }
     if !table.schema().primary_keys().is_empty()
