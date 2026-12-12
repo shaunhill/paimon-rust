@@ -601,7 +601,15 @@ impl TableCommit {
         .await
     }
 
-    pub(crate) async fn commit_if_latest_snapshot(
+    /// Commit new files in APPEND mode only if `expected_snapshot_id` is still
+    /// the latest snapshot.
+    ///
+    /// Fails with [`crate::Error::SnapshotConflict`] when another commit has
+    /// published a newer snapshot, so concurrent writers can fence each other.
+    /// The check repeats on every retry, and the snapshot is published only if
+    /// its file does not exist yet. An empty message list commits nothing and
+    /// does not check the latest snapshot.
+    pub async fn commit_if_latest_snapshot(
         &self,
         commit_messages: Vec<CommitMessage>,
         expected_snapshot_id: i64,
@@ -614,7 +622,9 @@ impl TableCommit {
         .await
     }
 
-    pub(crate) async fn commit_if_latest_snapshot_with_identifier(
+    /// Like [`Self::commit_if_latest_snapshot`], with a caller-provided commit
+    /// identifier recorded in the published snapshot.
+    pub async fn commit_if_latest_snapshot_with_identifier(
         &self,
         commit_messages: Vec<CommitMessage>,
         expected_snapshot_id: i64,
@@ -4127,15 +4137,9 @@ fn validate_expected_latest_snapshot(
     if actual_snapshot_id == Some(expected_snapshot_id) {
         return Ok(());
     }
-    Err(crate::Error::DataInvalid {
-        message: format!(
-            "Snapshot changed while committing index files: expected latest snapshot {}, got {}",
-            expected_snapshot_id,
-            actual_snapshot_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "none".to_string())
-        ),
-        source: None,
+    Err(crate::Error::SnapshotConflict {
+        expected_snapshot_id,
+        actual_snapshot_id,
     })
 }
 
@@ -5434,11 +5438,15 @@ mod tests {
         message.new_index_files = vec![test_global_index_file("diskann-0.index", 0, 0, 9)];
         let result = commit.commit_if_latest_snapshot(vec![message], 0).await;
 
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
         assert!(
-            err_msg.contains("Snapshot changed while committing index files"),
-            "expected snapshot guard error, got: {err_msg}"
+            matches!(
+                result,
+                Err(crate::Error::SnapshotConflict {
+                    expected_snapshot_id: 0,
+                    actual_snapshot_id: Some(1),
+                })
+            ),
+            "expected snapshot guard error, got: {result:?}"
         );
 
         let snap_manager = SnapshotManager::new(file_io.clone(), table_path.to_string());
