@@ -40,6 +40,7 @@ use crate::table::snapshot_commit::SnapshotCommit;
 use crate::table::{SnapshotManager, Table, TableScan};
 use crate::Result;
 use apache_avro::{to_value, Schema};
+use futures::{StreamExt, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,6 +49,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const BATCH_COMMIT_IDENTIFIER: i64 = i64::MAX;
 /// Java RollingFileWriter.CHECK_ROLLING_RECORD_CNT.
 const CHECK_ROLLING_RECORD_COUNT: usize = 1000;
+/// Existence checks in flight while validating the files of a commit being recovered.
+const RECOVERY_FILE_CHECKS_IN_FLIGHT: usize = 32;
 
 mod auto_index;
 #[cfg(test)]
@@ -1362,8 +1365,13 @@ impl TableCommit {
                 &entry.index_file,
             ));
         }
-        for path in paths {
-            if !self.table.file_io().exists(&path).await? {
+        // One existence check per file, run concurrently like Java's `checkFilesExistence`.
+        let file_io = self.table.file_io();
+        let mut checks = futures::stream::iter(paths)
+            .map(|path| async move { file_io.exists(&path).await.map(|exists| (path, exists)) })
+            .buffer_unordered(RECOVERY_FILE_CHECKS_IN_FLIGHT);
+        while let Some((path, exists)) = checks.try_next().await? {
+            if !exists {
                 return Err(crate::Error::DataInvalid {
                     message: format!("Cannot recover commit: file '{path}' does not exist"),
                     source: None,
@@ -5086,6 +5094,48 @@ mod tests {
             2,
             "an expired older identifier is still a retry"
         );
+    }
+
+    #[tokio::test]
+    async fn test_filter_and_commit_checks_every_new_file() {
+        let file_io = test_file_io();
+        let table_path = "memory:/test_filter_and_commit_checks_every_new_file";
+        setup_dirs(&file_io, table_path).await;
+        let names: Vec<String> = (0..40).map(|i| format!("data-{i}.parquet")).collect();
+        for name in &names {
+            file_io
+                .new_output(&format!("{table_path}/bucket-0/{name}"))
+                .unwrap()
+                .write(bytes::Bytes::from_static(b"data"))
+                .await
+                .unwrap();
+        }
+        let files = |names: &[String]| names.iter().map(|n| test_data_file(n, 1)).collect();
+
+        let commit = setup_commit(&file_io, table_path);
+        let mut missing = names.clone();
+        missing.insert(20, "data-missing.parquet".into());
+        let err = commit
+            .filter_and_commit_with_identifier(
+                vec![CommitMessage::new(vec![], 0, files(&missing))],
+                1,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("data-missing.parquet"),
+            "unexpected error: {err}"
+        );
+        assert!(latest_snapshot(&file_io, table_path).await.is_none());
+
+        commit
+            .filter_and_commit_with_identifier(
+                vec![CommitMessage::new(vec![], 0, files(&names))],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(latest_snapshot(&file_io, table_path).await.unwrap().id(), 1);
     }
 
     #[tokio::test]
