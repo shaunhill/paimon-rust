@@ -40,7 +40,7 @@ use crate::table::data_file_writer::DataFileWriter;
 use crate::table::dedicated_format_file_writer::AppendDedicatedFormatFileWriter;
 use crate::table::dynamic_bucket_index::DynamicBucketIndex;
 use crate::table::format_table_writer::FormatTableWriter;
-use crate::table::kv_file_writer::{KeyValueFileWriter, KeyValueWriteConfig};
+use crate::table::kv_file_writer::{KeyValueFileWriter, KeyValueWriteConfig, SequenceNumbers};
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::postpone_file_writer::{PostponeFileWriter, PostponeWriteConfig};
 use crate::table::prepared_files::PreparedFiles;
@@ -189,6 +189,9 @@ pub struct TableWrite {
     partition_seq_cache: HashMap<Vec<u8>, HashMap<i32, i64>>,
     sequence_snapshot: Option<Option<Snapshot>>,
     restore_snapshot_id: Option<i64>,
+    /// One sequence number for all key-value rows. Without it, numbers continue
+    /// from the files in each bucket.
+    sequence_number: Option<i64>,
     commit_user: String,
     /// Shared by this writer's postpone files, as in Java's per-writer writeId.
     postpone_write_id: i32,
@@ -267,6 +270,7 @@ impl TableWrite {
             partition_seq_cache: HashMap::new(),
             sequence_snapshot: None,
             restore_snapshot_id: None,
+            sequence_number: None,
             commit_user,
             postpone_write_id: 0,
             bucket_assigner: BucketAssignerEnum::Constant(ConstantBucketAssigner::new(
@@ -576,6 +580,7 @@ impl TableWrite {
             partition_seq_cache: HashMap::new(),
             sequence_snapshot: None,
             restore_snapshot_id: None,
+            sequence_number: None,
             commit_user,
             postpone_write_id: (uuid::Uuid::new_v4().as_u128() % i32::MAX as u128) as i32,
             bucket_assigner,
@@ -660,6 +665,11 @@ impl TableWrite {
     pub fn with_overwrite(mut self) -> Self {
         self.is_overwrite = true;
         self.bucket_assigner.set_overwrite(true);
+        self
+    }
+
+    pub(super) fn with_sequence_number(mut self, sequence_number: i64) -> Self {
+        self.sequence_number = Some(sequence_number);
         self
     }
 
@@ -2014,7 +2024,12 @@ impl TableWrite {
         bucket: i32,
         partition_bytes: &[u8],
     ) -> Result<FileWriter> {
-        let next_seq = self.next_bucket_sequence(partition_bytes, bucket).await?;
+        let sequence_numbers = match self.sequence_number {
+            Some(number) => SequenceNumbers::Fixed(number),
+            None => {
+                SequenceNumbers::Next(self.next_bucket_sequence(partition_bytes, bucket).await?)
+            }
+        };
 
         Ok(FileWriter::KeyValue(
             KeyValueFileWriter::new(
@@ -2044,7 +2059,7 @@ impl TableWrite {
                     merge_engine: self.merge_engine,
                     file_index_options: self.file_index_options.clone(),
                 },
-                next_seq,
+                sequence_numbers,
             )?
             .with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone())
             .with_resources(self.resources.clone()),

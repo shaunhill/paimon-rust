@@ -44,7 +44,9 @@ use crate::table::sort_merge::{
     MergeRow, PartialUpdateMergeFunction,
 };
 use crate::Result;
-use arrow_array::{Array, BooleanArray, Int64Array, Int8Array, RecordBatch, UInt32Array};
+use arrow_array::{
+    Array, BooleanArray, Int64Array, Int8Array, RecordBatch, UInt32Array, UInt64Array,
+};
 use arrow_ord::sort::{lexsort_to_indices, SortColumn, SortOptions};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
@@ -60,8 +62,7 @@ pub(crate) struct KeyValueFileWriter {
     target_file_size: i64,
     target_file_row_num: i64,
     ignore_delete: bool,
-    /// Next sequence number to assign (bucket-local, always auto-incremented).
-    next_sequence_number: i64,
+    sequence_numbers: SequenceNumbers,
     /// Buffered batches (user schema).
     buffer: Vec<RecordBatch>,
     /// Approximate buffered bytes.
@@ -110,11 +111,40 @@ pub(crate) struct KeyValueWriteConfig {
     pub file_index_options: Option<Arc<FileIndexOptions>>,
 }
 
+/// The sequence numbers a writer gives to its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SequenceNumbers {
+    /// The next bucket-local number. Each row increments it.
+    Next(i64),
+    /// One number for every row, chosen by the caller of
+    /// [`WriteBuilder::with_sequence_number`](super::WriteBuilder::with_sequence_number).
+    Fixed(i64),
+}
+
+impl From<i64> for SequenceNumbers {
+    fn from(next: i64) -> Self {
+        Self::Next(next)
+    }
+}
+
+impl SequenceNumbers {
+    fn take(&mut self, num_rows: usize) -> Int64Array {
+        match self {
+            Self::Next(next) => {
+                let start = *next;
+                *next += num_rows as i64;
+                Int64Array::from_iter_values(start..*next)
+            }
+            Self::Fixed(number) => Int64Array::from_value(*number, num_rows),
+        }
+    }
+}
+
 impl KeyValueFileWriter {
     pub(crate) fn new(
         file_io: FileIO,
         config: KeyValueWriteConfig,
-        next_sequence_number: i64,
+        sequence_numbers: impl Into<SequenceNumbers>,
     ) -> Result<Self> {
         let core_options = CoreOptions::new(&config.table_options);
         let target_file_size = core_options.target_file_size();
@@ -154,7 +184,7 @@ impl KeyValueFileWriter {
             target_file_size,
             target_file_row_num,
             ignore_delete,
-            next_sequence_number,
+            sequence_numbers: sequence_numbers.into(),
             buffer: Vec::new(),
             buffer_bytes: 0,
             resources: None,
@@ -279,13 +309,11 @@ impl KeyValueFileWriter {
             return Ok(());
         }
 
-        // Assign auto-incremented sequence numbers BEFORE sorting (arrival order).
-        let start_seq = self.next_sequence_number;
-        let end_seq = start_seq + num_rows as i64 - 1;
-        self.next_sequence_number = end_seq + 1;
-        let seq_array = Arc::new(Int64Array::from_iter_values(start_seq..=end_seq));
+        // Assign sequence numbers BEFORE sorting (arrival order).
+        let seq_array = Arc::new(self.sequence_numbers.take(num_rows));
 
-        // Sort by: primary key columns + sequence field columns + auto-increment seq.
+        // Sort by: primary key columns + sequence field columns + arrival order.
+        // Arrival order equals sequence order, except when all numbers are fixed.
         let mut sort_columns: Vec<SortColumn> = Vec::new();
         for &idx in &self.config.primary_key_indices {
             sort_columns.push(SortColumn {
@@ -308,7 +336,7 @@ impl KeyValueFileWriter {
             });
         }
         sort_columns.push(SortColumn {
-            values: seq_array.clone(),
+            values: Arc::new(UInt64Array::from_iter_values(0..num_rows as u64)),
             options: Some(SortOptions {
                 descending: false,
                 nulls_first: true,
@@ -2205,13 +2233,13 @@ mod tests {
         writer.write(&batch).await.unwrap();
         assert!(writer.buffer.is_empty());
         assert_eq!(writer.buffer_bytes, 0);
-        assert_eq!(writer.next_sequence_number, 7);
+        assert_eq!(writer.sequence_numbers, SequenceNumbers::Next(7));
 
         let prepared = writer.prepare_commit().await.unwrap();
 
         assert!(prepared.data_files.is_empty());
         assert!(prepared.changelog_files.is_empty());
-        assert_eq!(writer.next_sequence_number, 7);
+        assert_eq!(writer.sequence_numbers, SequenceNumbers::Next(7));
     }
 
     #[tokio::test]
@@ -2262,7 +2290,7 @@ mod tests {
             assert_eq!(file.max_sequence_number, 7);
             assert_eq!(file.delete_row_count, Some(0));
         }
-        assert_eq!(writer.next_sequence_number, 8);
+        assert_eq!(writer.sequence_numbers, SequenceNumbers::Next(8));
     }
 
     #[tokio::test]
