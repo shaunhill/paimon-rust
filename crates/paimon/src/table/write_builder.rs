@@ -817,4 +817,34 @@ mod tests {
         let table = test_pk_table(&file_io, "memory:/test_sequence_number_negative");
         assert!(table.new_write_builder().with_sequence_number(-1).is_err());
     }
+
+    #[tokio::test]
+    async fn test_first_commit_expects_no_snapshot() {
+        let file_io = test_file_io();
+        let table_path = "memory:/test_first_commit_expects_no_snapshot";
+        setup_dirs(&file_io, table_path).await;
+        let table = test_pk_table(&file_io, table_path);
+        let commit = table.new_write_builder().new_commit();
+        let batch = make_batch(vec![1], vec![10]);
+        let first = write_with_sequence_number(&table, 1, std::slice::from_ref(&batch)).await;
+        let second = write_with_sequence_number(&table, 2, &[batch]).await;
+
+        let early = commit.commit_if_latest_snapshot(first.clone(), 1).await;
+        assert!(matches!(
+            early,
+            Err(crate::Error::SnapshotConflict {
+                expected_snapshot_id: 1,
+                actual_snapshot_id: None,
+            })
+        ));
+        commit.commit_if_latest_snapshot(first, 0).await.unwrap();
+        let late = commit.commit_if_latest_snapshot(second, 0).await;
+        assert!(matches!(
+            late,
+            Err(crate::Error::SnapshotConflict {
+                expected_snapshot_id: 0,
+                actual_snapshot_id: Some(1),
+            })
+        ));
+    }
 }
