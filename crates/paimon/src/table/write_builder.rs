@@ -21,6 +21,7 @@
 
 use super::format_write_builder::FormatWriteBuilder;
 use crate::resource::ResourceContext;
+use crate::spec::POSTPONE_BUCKET;
 use crate::table::{
     DataEvolutionDeleteWriter, DataEvolutionWriter, Table, TableCommit, TableUpdate, TableWrite,
 };
@@ -111,6 +112,36 @@ impl<'a> WriteBuilder<'a> {
         }
     }
 
+    /// Give every row of the writers created by this builder the same sequence
+    /// number, instead of the next numbers of its bucket. Readers then merge the
+    /// rows of a key by this number, in whatever order writers commit. The
+    /// writer does not read the table to find the next numbers.
+    ///
+    /// The order of two rows with the same key and number is only defined
+    /// within one flush, so a key should come once for each number. Only valid
+    /// for primary-key tables that are not in postpone-bucket mode.
+    pub fn with_sequence_number(self, sequence_number: i64) -> crate::Result<Self> {
+        if sequence_number < 0 {
+            return Err(crate::Error::DataInvalid {
+                message: "Sequence number must not be negative".into(),
+                source: None,
+            });
+        }
+        match self.0 {
+            WriteBuilderKind::Paimon(mut builder)
+                if !builder.table.schema().primary_keys().is_empty()
+                    && crate::spec::CoreOptions::new(builder.table.schema().options()).bucket()
+                        != POSTPONE_BUCKET =>
+            {
+                builder.sequence_number = Some(sequence_number);
+                Ok(Self(WriteBuilderKind::Paimon(builder)))
+            }
+            _ => Err(crate::Error::Unsupported {
+                message: "A sequence number is only valid for primary-key tables that are not in postpone-bucket mode".into(),
+            }),
+        }
+    }
+
     /// Share a memory budget across table writers created by `new_write`.
     pub fn with_resources(self, resources: ResourceContext) -> Self {
         match self.0 {
@@ -181,6 +212,7 @@ struct PaimonWriteBuilder<'a> {
     overwrite: bool,
     resources: Option<ResourceContext>,
     restore_snapshot_id: Option<i64>,
+    sequence_number: Option<i64>,
 }
 
 impl<'a> PaimonWriteBuilder<'a> {
@@ -191,6 +223,7 @@ impl<'a> PaimonWriteBuilder<'a> {
             overwrite: false,
             resources: None,
             restore_snapshot_id: None,
+            sequence_number: None,
         }
     }
 
@@ -256,6 +289,9 @@ impl<'a> PaimonWriteBuilder<'a> {
         }
         if let Some(snapshot_id) = self.restore_snapshot_id {
             write.set_restore_snapshot(snapshot_id);
+        }
+        if let Some(sequence_number) = self.sequence_number {
+            write = write.with_sequence_number(sequence_number);
         }
         Ok(write)
     }
@@ -373,9 +409,11 @@ mod tests {
     use crate::catalog::Identifier;
     use crate::io::{FileIO, FileIOBuilder};
     use crate::spec::{
-        CommitKind, DataType, IntType, Schema, TableSchema, VarCharType, POSTPONE_BUCKET,
+        CommitKind, DataType, IntType, Schema, TableSchema, VarCharType, VALUE_KIND_FIELD_NAME,
     };
-    use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use arrow_array::{Int32Array, Int64Array, Int8Array, RecordBatch, StringArray};
     use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
     use std::sync::Arc;
 
@@ -665,5 +703,118 @@ mod tests {
             .unwrap();
         let messages = update.prepare_commit().await.unwrap();
         assert!(messages.is_empty());
+    }
+
+    fn test_pk_table(file_io: &FileIO, table_path: &str) -> Table {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("value", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .build()
+            .unwrap();
+        Table::new(
+            file_io.clone(),
+            Identifier::new("default", "test_sequence_number"),
+            table_path.to_string(),
+            TableSchema::new(0, &schema),
+            None,
+        )
+    }
+
+    async fn write_with_sequence_number(
+        table: &Table,
+        sequence_number: i64,
+        batches: &[RecordBatch],
+    ) -> Vec<crate::table::CommitMessage> {
+        let builder = table
+            .new_write_builder()
+            .with_sequence_number(sequence_number)
+            .unwrap();
+        let mut write = builder.new_write().unwrap();
+        for batch in batches {
+            write.write_arrow_batch(batch).await.unwrap();
+        }
+        write.prepare_commit().await.unwrap()
+    }
+
+    async fn read_rows(table: &Table) -> Vec<(i32, i32)> {
+        let read = table.new_read_builder();
+        let plan = read.new_scan().plan().await.unwrap();
+        let batches = read.new_read().unwrap().to_arrow(plan.splits()).unwrap();
+        let batches: Vec<RecordBatch> = futures::TryStreamExt::try_collect(batches).await.unwrap();
+        let rows = batches.iter().flat_map(|batch| {
+            let column = |at: usize| batch.column(at).as_primitive::<Int32Type>().values();
+            column(0).iter().copied().zip(column(1).iter().copied())
+        });
+        rows.collect()
+    }
+
+    #[tokio::test]
+    async fn test_sequence_number_decides_whatever_the_commit_order_is() {
+        let file_io = test_file_io();
+        let table_path = "memory:/test_sequence_number_order";
+        setup_dirs(&file_io, table_path).await;
+        let table = test_pk_table(&file_io, table_path);
+        let commit = table.new_write_builder().new_commit();
+
+        let older =
+            write_with_sequence_number(&table, 10, &[make_batch(vec![1, 2, 3], vec![10, 20, 30])])
+                .await;
+        let newer = write_with_sequence_number(&table, 21, &[make_batch(vec![1], vec![11])]).await;
+        let deletes = make_batch(vec![2], vec![20]);
+        let mut fields = deletes.schema().fields().to_vec();
+        fields.push(Arc::new(ArrowField::new(
+            VALUE_KIND_FIELD_NAME,
+            ArrowDataType::Int8,
+            false,
+        )));
+        let mut columns = deletes.columns().to_vec();
+        columns.push(Arc::new(Int8Array::from(vec![3])));
+        let deletes = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        let deletes = write_with_sequence_number(&table, 20, &[deletes]).await;
+
+        for (messages, number) in [(&older, 10), (&newer, 21), (&deletes, 20)] {
+            let file = &messages[0].new_files[0];
+            assert_eq!(
+                (file.min_sequence_number, file.max_sequence_number),
+                (number, number)
+            );
+        }
+        for messages in [newer, deletes, older] {
+            commit.commit(messages).await.unwrap();
+        }
+        assert_eq!(read_rows(&table).await, vec![(1, 11), (3, 30)]);
+    }
+
+    #[tokio::test]
+    async fn test_sequence_number_keeps_arrival_order_within_a_flush() {
+        let file_io = test_file_io();
+        let table_path = "memory:/test_sequence_number_arrival";
+        setup_dirs(&file_io, table_path).await;
+        let table = test_pk_table(&file_io, table_path);
+        let batches: Vec<_> = (0..100)
+            .map(|value| make_batch(vec![1, 2], vec![value, -value]))
+            .collect();
+        let messages = write_with_sequence_number(&table, 7, &batches).await;
+        let commit = table.new_write_builder().new_commit();
+        commit.commit(messages).await.unwrap();
+        assert_eq!(read_rows(&table).await, vec![(1, 99), (2, -99)]);
+    }
+
+    #[test]
+    fn test_sequence_number_is_only_for_tables_that_merge_by_it() {
+        let file_io = test_file_io();
+        let postpone = test_postpone_pk_table(&file_io, "memory:/test_sequence_number_postpone");
+        let append = test_data_evolution_table(&file_io, "memory:/test_sequence_number_append");
+        for table in [&postpone, &append] {
+            let builder = table.new_write_builder().with_sequence_number(1);
+            assert!(matches!(
+                builder.err(),
+                Some(crate::Error::Unsupported { .. })
+            ));
+        }
+        let table = test_pk_table(&file_io, "memory:/test_sequence_number_negative");
+        assert!(table.new_write_builder().with_sequence_number(-1).is_err());
     }
 }
