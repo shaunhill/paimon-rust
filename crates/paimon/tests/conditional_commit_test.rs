@@ -146,3 +146,37 @@ async fn racing_conditional_commits_publish_one_snapshot() {
     assert_eq!(latest_id(&table).await, Some(2));
     assert_eq!(ids(&table).await.len(), 2);
 }
+
+#[tokio::test]
+async fn first_commit_expects_no_snapshot() {
+    let table = table("first").await;
+    let commit = table.new_write_builder().new_commit();
+    let first = stage(&table, vec![1], vec![10]).await;
+    let second = stage(&table, vec![2], vec![20]).await;
+
+    let early = commit.commit_if_latest_snapshot(first.clone(), 1).await;
+    assert!(
+        matches!(
+            early,
+            Err(Error::SnapshotConflict {
+                expected_snapshot_id: 1,
+                actual_snapshot_id: None,
+            })
+        ),
+        "got {early:?}"
+    );
+    commit.commit_if_latest_snapshot(first, 0).await.unwrap();
+    let late = commit.commit_if_latest_snapshot(second, 0).await;
+    assert!(
+        matches!(
+            late,
+            Err(Error::SnapshotConflict {
+                expected_snapshot_id: 0,
+                actual_snapshot_id: Some(1),
+            })
+        ),
+        "got {late:?}"
+    );
+    assert_eq!(latest_id(&table).await, Some(1));
+    assert_eq!(ids(&table).await, vec![1]);
+}

@@ -602,7 +602,7 @@ impl TableCommit {
     }
 
     /// Commit new files in APPEND mode only if `expected_snapshot_id` is still
-    /// the latest snapshot.
+    /// the latest snapshot. Zero denotes a table without snapshots.
     ///
     /// Fails with [`crate::Error::SnapshotConflict`] when another commit has
     /// published a newer snapshot, so concurrent writers can fence each other.
@@ -4134,7 +4134,7 @@ fn validate_expected_latest_snapshot(
         return Ok(());
     };
     let actual_snapshot_id = latest_snapshot.as_ref().map(Snapshot::id);
-    if actual_snapshot_id == Some(expected_snapshot_id) {
+    if actual_snapshot_id.unwrap_or(0) == expected_snapshot_id {
         return Ok(());
     }
     Err(crate::Error::SnapshotConflict {
