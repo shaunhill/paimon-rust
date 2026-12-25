@@ -1531,6 +1531,9 @@ impl FileRead for InputFileReader {
 }
 
 const FILE_WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+/// Parts of one data file that upload at the same time, as `fs.s3a.fast.upload.active.blocks` in Hadoop. A writer
+/// holds up to this many chunks in memory.
+const FILE_WRITE_CONCURRENCY: usize = 4;
 
 #[async_trait::async_trait]
 pub trait FileWrite: Send + Unpin + 'static {
@@ -2172,8 +2175,8 @@ impl OutputFile {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
         let writer: Box<dyn AsyncFileWrite> = Box::new(
             op.writer_with(&relative_path)
-                .chunk(8 * 1024 * 1024)
-                .concurrent(1)
+                .chunk(FILE_WRITE_CHUNK_SIZE)
+                .concurrent(FILE_WRITE_CONCURRENCY)
                 .await?
                 .into_futures_async_write()
                 .compat_write(),
@@ -2188,6 +2191,73 @@ impl OutputFile {
             delegate_shutdown: false,
             invalidation: None,
         }))
+    }
+}
+
+#[cfg(all(test, feature = "storage-s3"))]
+mod multipart_upload_test {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::body::Bytes;
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use axum::routing::put;
+    use axum::Router;
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Barrier;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn parts_of_a_data_file_upload_at_the_same_time() {
+        let parts = Arc::new(Mutex::new(BTreeMap::new()));
+        let uploaded = parts.clone();
+        // No part gets an answer before all have arrived, so sequential uploads never finish.
+        let all_arrived = Arc::new(Barrier::new(FILE_WRITE_CONCURRENCY));
+        let upload_part = move |Query(query): Query<HashMap<String, String>>, part: Bytes| async move {
+            let number: usize = query["partNumber"].parse().unwrap();
+            uploaded.lock().unwrap().insert(number, part);
+            all_arrived.wait().await;
+            HeaderMap::from_iter([("etag".parse().unwrap(), "\"part\"".parse().unwrap())])
+        };
+        let create_or_complete = |Query(query): Query<HashMap<String, String>>| async move {
+            match query.contains_key("uploads") {
+                true => "<InitiateMultipartUploadResult><UploadId>upload</UploadId></InitiateMultipartUploadResult>",
+                false => "<CompleteMultipartUploadResult><ETag>\"file\"</ETag></CompleteMultipartUploadResult>",
+            }
+        };
+        let app = Router::new()
+            .route("/*path", put(upload_part).post(create_or_complete))
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let file_io = FileIOBuilder::new("s3")
+            .with_prop("s3.endpoint", endpoint)
+            .with_prop("s3.region", "us-east-1")
+            .with_prop("s3.access-key", "key")
+            .with_prop("s3.secret-key", "secret")
+            .with_prop("s3.path-style-access", "true")
+            .build()
+            .unwrap();
+        let data: Vec<u8> = (0..FILE_WRITE_CONCURRENCY)
+            .flat_map(|part| vec![part as u8; FILE_WRITE_CHUNK_SIZE])
+            .collect();
+
+        let output = file_io.new_output("s3://bucket/data.parquet").unwrap();
+        let write = async {
+            let mut writer = output.async_writer().await.unwrap();
+            writer.write_all(&data).await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        let written = tokio::time::timeout(Duration::from_secs(30), write).await;
+        server.abort();
+
+        written.expect("the parts wait for each other");
+        let parts = std::mem::take(&mut *parts.lock().unwrap());
+        assert!(parts.into_values().collect::<Vec<_>>().concat() == data);
     }
 }
 
