@@ -1532,7 +1532,7 @@ impl FileRead for InputFileReader {
 
 const FILE_WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 /// Parts of one data file that upload at the same time, as `fs.s3a.fast.upload.active.blocks` in Hadoop. A writer
-/// holds up to this many chunks in memory.
+/// holds two chunks more than this in memory: one that waits for a free upload, and one that is being filled.
 const FILE_WRITE_CONCURRENCY: usize = 4;
 
 #[async_trait::async_trait]
