@@ -1022,3 +1022,92 @@ async fn rowkind_field_rejects_value_kind_conflict() {
         "got {err:?}"
     );
 }
+
+async fn commit_kinds(table: &paimon::table::Table) -> Vec<paimon::spec::CommitKind> {
+    let manager = table.snapshot_manager();
+    let latest = manager.get_latest_snapshot_id().await.unwrap().unwrap_or(0);
+    let mut kinds = Vec::new();
+    for id in 1..=latest {
+        kinds.push(
+            manager
+                .get_snapshot(id)
+                .await
+                .unwrap()
+                .commit_kind()
+                .clone(),
+        );
+    }
+    kinds
+}
+
+#[tokio::test]
+async fn deduplicate_rowkind_field_auto_compacts_deletes_away() {
+    use paimon::spec::CommitKind::{APPEND, COMPACT};
+    let path = "memory:/rowkind_field_auto_compact_dedup";
+    let schema = rowkind_field_schema(
+        "op",
+        &[
+            ("write-only", "false"),
+            ("num-sorted-run.compaction-trigger", "2"),
+        ],
+    );
+    let (file_io, table) = memory_table(path, schema);
+    setup_dirs(&file_io, path).await;
+    persist_table_schema(&file_io, path, table.schema()).await;
+
+    write_batch(
+        &table,
+        &make_batch_with_rowkind(vec![1, 2], vec![10, 20], vec!["+I", "+I"], "op"),
+    )
+    .await;
+    write_batch(
+        &table,
+        &make_batch_with_rowkind(vec![1], vec![10], vec!["-D"], "op"),
+    )
+    .await;
+    write_batch(
+        &table,
+        &make_batch_with_rowkind(vec![3], vec![30], vec!["+I"], "op"),
+    )
+    .await;
+
+    assert_eq!(
+        commit_kinds(&table).await,
+        vec![APPEND, APPEND, APPEND, COMPACT]
+    );
+    assert_eq!(
+        scan_id_values(&table).await,
+        std::collections::BTreeMap::from([(2, 20), (3, 30)])
+    );
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    assert!(plan
+        .splits()
+        .iter()
+        .flat_map(|split| split.data_files())
+        .all(|file| file.level > 0));
+}
+
+#[tokio::test]
+async fn first_row_rowkind_field_rows_are_visible_after_write() {
+    use paimon::spec::CommitKind::{APPEND, COMPACT};
+    let path = "memory:/rowkind_field_auto_compact_first_row";
+    let schema = rowkind_field_schema(
+        "op",
+        &[("write-only", "false"), ("merge-engine", "first-row")],
+    );
+    let (file_io, table) = memory_table(path, schema);
+    setup_dirs(&file_io, path).await;
+    persist_table_schema(&file_io, path, table.schema()).await;
+
+    write_batch(
+        &table,
+        &make_batch_with_rowkind(vec![1, 2], vec![10, 20], vec!["+I", "+I"], "op"),
+    )
+    .await;
+
+    assert_eq!(commit_kinds(&table).await, vec![APPEND, COMPACT]);
+    assert_eq!(
+        scan_id_values(&table).await,
+        std::collections::BTreeMap::from([(1, 10), (2, 20)])
+    );
+}
