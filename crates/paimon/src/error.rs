@@ -138,6 +138,16 @@ pub enum Error {
     TableNotExist { full_name: String },
     #[snafu(display("Snapshot {} does not exist.", snapshot_id))]
     SnapshotNotExist { snapshot_id: i64 },
+    /// A conditional commit found a latest snapshot other than the expected one.
+    #[snafu(display(
+        "Snapshot changed while committing: expected latest snapshot {}, got {}",
+        expected_snapshot_id,
+        actual_snapshot_id.map_or_else(|| "none".to_string(), |id| id.to_string())
+    ))]
+    SnapshotConflict {
+        expected_snapshot_id: i64,
+        actual_snapshot_id: Option<i64>,
+    },
     #[snafu(display("Tag {} already exists.", tag_name))]
     TagAlreadyExist { tag_name: String },
     #[snafu(display("Tag {} does not exist.", tag_name))]
