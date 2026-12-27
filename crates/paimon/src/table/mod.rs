@@ -444,7 +444,8 @@ impl Table {
         )
     }
 
-    fn data_file_bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
+    /// The folder of the data files of a bucket. `partition` is that of a [`CommitMessage`].
+    pub fn data_file_bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
         let partition_keys = self.schema().partition_keys();
         let data_location = self.data_file_location();
         if partition_keys.is_empty() {
