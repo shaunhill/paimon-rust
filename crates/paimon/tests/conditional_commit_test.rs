@@ -180,3 +180,23 @@ async fn first_commit_expects_no_snapshot() {
     assert_eq!(latest_id(&table).await, Some(1));
     assert_eq!(ids(&table).await, vec![1]);
 }
+
+#[tokio::test]
+async fn check_recovery_files_finds_a_file_that_is_gone() {
+    let table = table("recovery").await;
+    let messages = stage(&table, vec![1], vec![10]).await;
+    let commit = table.new_write_builder().new_commit();
+    commit.check_recovery_files(&messages).await.unwrap();
+
+    commit.commit(messages.clone()).await.unwrap();
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let split = &plan.splits()[0];
+    let path = split.data_file_path(&split.data_files()[0]);
+    table.file_io().delete_file(&path).await.unwrap();
+
+    let gone = commit.check_recovery_files(&messages).await;
+    assert!(
+        matches!(&gone, Err(Error::DataInvalid { message, .. }) if message.contains("does not exist")),
+        "got {gone:?}"
+    );
+}

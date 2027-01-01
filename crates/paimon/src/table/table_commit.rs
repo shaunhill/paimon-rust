@@ -427,7 +427,12 @@ impl TableCommit {
         Ok(count)
     }
 
-    async fn check_recovery_files(&self, messages: &[CommitMessage]) -> Result<()> {
+    /// Fail if a file of these messages no longer exists, as Java `TableCommitImpl.checkFilesExistence` does.
+    ///
+    /// Call it before a commit that may be a repeat, such as one with
+    /// [`Self::commit_if_latest_snapshot_with_identifier`], which does not check this. If the
+    /// first attempt succeeded and its snapshot expired, compaction can have replaced its files.
+    pub async fn check_recovery_files(&self, messages: &[CommitMessage]) -> Result<()> {
         reject_compact_increment(messages)?;
         self.check_recovery_entries(
             &self.messages_to_entries(messages),
